@@ -1,0 +1,145 @@
+# Downloads Dota 2 hero win rates every week and saves them as meta.json,
+# which the "dota" Google Sheet reads. Needs one repository secret: STRATZ_TOKEN.
+name: Update Dota meta
+
+on:
+  schedule:
+    - cron: "23 5 * * 2"        # Tuesdays 05:23 UTC, a few hours before the sheet refreshes
+  workflow_dispatch:            # the "Run workflow" button
+  push:
+    paths: [".github/workflows/meta.yml"]   # also runs when this file is added or edited
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dota-meta
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Download win rates
+        env:
+          STRATZ_TOKEN: ${{ secrets.STRATZ_TOKEN }}
+        shell: python
+        run: |
+          import json, os, sys, time, urllib.request, urllib.error
+          from datetime import datetime, timezone
+
+          RANKS = "DIVINE, IMMORTAL"   # STRATZ ranks to count
+          WEEKS = 2                    # recent weeks to combine (the current one is included)
+          OUT = "meta.json"
+
+          def get(url, data=None, headers=None, tries=5, wait=20):
+              problem = ""
+              for i in range(tries):
+                  if i:
+                      print(f"  {problem}, waiting {wait * i}s", flush=True)
+                      time.sleep(wait * i)
+                  try:
+                      req = urllib.request.Request(url, data=data, headers={"User-Agent": "dota-meta-sheet", **(headers or {})})
+                      with urllib.request.urlopen(req, timeout=60) as r:
+                          return json.load(r)
+                  except urllib.error.HTTPError as e:
+                      problem = f"HTTP {e.code}"
+                      if e.code in (400, 401, 403, 404):
+                          break
+                  except (OSError, ValueError) as e:
+                      problem = f"{type(e).__name__}: {e}"
+              raise RuntimeError(problem)
+
+          def stratz(query):
+              token = os.environ.get("STRATZ_TOKEN", "").strip()
+              if token.lower().startswith("bearer "):
+                  token = token[7:].strip()
+              if not token:
+                  raise RuntimeError("the STRATZ_TOKEN secret is missing")
+              for i in range(5):
+                  d = get("https://api.stratz.com/graphql", json.dumps({"query": query}).encode(),
+                          {"User-Agent": "STRATZ_API", "Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                  if d.get("data") and not d.get("errors"):
+                      return d["data"]
+                  problem = str((d.get("errors") or [{}])[0].get("message") or d.get("message") or "empty reply")[:200]
+                  if "temporarily" not in problem and "retry" not in problem.lower():
+                      break
+                  time.sleep(20 * (i + 1))   # STRATZ says "busy, retry in a moment" now and then
+              raise RuntimeError(problem)
+
+          def from_stratz():
+              names = {h["id"]: h["displayName"] for h in stratz("{ constants { heroes { id displayName } } }")["constants"]["heroes"]
+                       if h.get("displayName")}
+              heroes = {}
+              for pos in range(1, 6):
+                  rows = stratz("{ heroStats { winWeek(take: %d, bracketIds: [%s], positionIds: [POSITION_%d], "
+                                "gameModeIds: [ALL_PICK_RANKED]) { week heroId matchCount winCount } } }"
+                                % (WEEKS, RANKS, pos))["heroStats"]["winWeek"] or []
+                  keep = sorted({r["week"] for r in rows}, reverse=True)[:WEEKS]
+                  seen = set()
+                  for r in rows:
+                      if r["week"] in keep and r["heroId"] in names:
+                          seen.add(r["heroId"])
+                          cell = heroes.setdefault(names[r["heroId"]], {}).setdefault(str(pos), [0, 0])
+                          cell[0] += r["matchCount"]
+                          cell[1] += r["winCount"]
+                  print(f"  position {pos}: {len(seen)} heroes", flush=True)
+                  if len(seen) < 60:
+                      raise RuntimeError(f"only {len(seen)} heroes came back for position {pos}")
+                  time.sleep(1)
+              return heroes
+
+          def age_days(path):
+              try:
+                  with open(path) as f:
+                      then = datetime.fromisoformat(json.load(f)["fetched_at"])
+                  return (datetime.now(timezone.utc) - then).total_seconds() / 86400
+              except (OSError, ValueError, KeyError):
+                  return 9999
+
+          def main():
+              opendota = None
+              try:
+                  opendota = get("https://api.opendota.com/api/heroStats")
+                  print(f"OpenDota: OK, {len(opendota)} heroes")
+              except RuntimeError as e:
+                  print(f"OpenDota: {e} (only used for pro picks and bans, so carrying on)")
+
+              note = ""
+              try:
+                  heroes, by_position = from_stratz(), True
+                  source = f"STRATZ, Divine + Immortal, last {WEEKS} weeks"
+                  print("STRATZ: OK")
+              except RuntimeError as e:
+                  print(f"::error::STRATZ: {e}")
+                  if not opendota or age_days(OUT) < 21:
+                      sys.exit("Stopped. The last good meta.json was left as it is.")
+                  heroes, by_position = {}, False
+                  for h in opendota:
+                      heroes[h["localized_name"]] = {"0": [h.get("7_pick") or 0, h.get("7_win") or 0]}
+                  source = "OpenDota, Divine, last 7 days"
+                  note = f"STRATZ did not work ({e}), so win rates are per hero, not per position."
+
+              patch = ""
+              try:
+                  patches = get("https://www.dota2.com/datafeed/patchnoteslist?language=english", tries=2)["patches"]
+                  patch = str(max(patches, key=lambda p: p["patch_timestamp"])["patch_name"])
+              except (RuntimeError, KeyError, ValueError) as e:
+                  print(f"Patch number: {e} (not a problem)")
+
+              pro = {h["localized_name"]: (h.get("pro_pick") or 0) + (h.get("pro_ban") or 0) for h in opendota or []}
+              with open(OUT, "w") as f:
+                  json.dump({"fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "source": source,
+                             "by_position": by_position, "patch": patch, "note": note, "heroes": heroes, "pro": pro},
+                            f, separators=(",", ":"))
+              print(f"Wrote {OUT}: {len(heroes)} heroes, {source}")
+
+          main()
+      - name: Save meta.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add meta.json
+          git commit -m "Update Dota meta"
+          git push
