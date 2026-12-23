@@ -1,5 +1,5 @@
 # Downloads Dota 2 hero win rates every week and saves them as meta.json,
-# which the "dota" Google Sheet reads. Needs one repository secret: STRATZ_TOKEN.
+# (version 2) which the "dota" Google Sheet reads. Needs one repository secret: STRATZ_TOKEN.
 name: Update Dota meta
 
 on:
@@ -26,12 +26,25 @@ jobs:
           STRATZ_TOKEN: ${{ secrets.STRATZ_TOKEN }}
         shell: python
         run: |
-          import json, os, sys, time, urllib.request, urllib.error
+          import base64, json, os, re, sys, time, urllib.request, urllib.error
           from datetime import datetime, timezone
 
           RANKS = "DIVINE, IMMORTAL"   # STRATZ ranks to count
           WEEKS = 2                    # recent weeks to combine (the current one is included)
           OUT = "meta.json"
+
+          def why(e):
+              """What a refused request actually said, in one short line."""
+              body = e.read(20000).decode("utf-8", "replace") if e.fp else ""
+              mitigated = e.headers.get("cf-mitigated") if e.headers else None
+              if mitigated or "Just a moment" in body or "Attention Required" in body:
+                  return f"HTTP {e.code}, stopped by Cloudflare's bot check before reaching the site"
+              try:
+                  body = str(json.loads(body).get("message") or body)
+              except (ValueError, AttributeError):
+                  body = re.sub(r"<[^>]+>", " ", body)
+              body = re.sub(r"eyJ[\w.-]+", "[token]", " ".join(body.split()))[:150]
+              return f"HTTP {e.code}, reply: {body or 'empty'}"
 
           def get(url, data=None, headers=None, tries=5, wait=20):
               problem = ""
@@ -44,19 +57,32 @@ jobs:
                       with urllib.request.urlopen(req, timeout=60) as r:
                           return json.load(r)
                   except urllib.error.HTTPError as e:
-                      problem = f"HTTP {e.code}"
-                      if e.code in (400, 401, 403, 404):
+                      problem = why(e)
+                      if e.code in (400, 401, 404) or (e.code == 403 and i >= 2):
                           break
                   except (OSError, ValueError) as e:
                       problem = f"{type(e).__name__}: {e}"
               raise RuntimeError(problem)
 
+          def read_token():
+              """The token from the secret, without stray spaces, line breaks, quotes or labels."""
+              raw = os.environ.get("STRATZ_TOKEN", "")
+              if not raw.strip():
+                  raise RuntimeError("the STRATZ_TOKEN secret is missing or has a different name")
+              found = re.search(r"eyJ[\w-]+\.[\w-]+\.[\w-]+", re.sub(r"\s+", "", raw))
+              if not found:
+                  raise RuntimeError("the saved STRATZ_TOKEN is not a full token: it should start with eyJ and have two dots in it")
+              try:
+                  part = found[0].split(".")[1]
+                  expires = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))).get("exp")
+              except ValueError:
+                  raise RuntimeError("the saved STRATZ_TOKEN is damaged, copy it again") from None
+              if expires and expires < time.time():
+                  raise RuntimeError("the saved STRATZ_TOKEN has expired")
+              return found[0]
+
           def stratz(query):
-              token = os.environ.get("STRATZ_TOKEN", "").strip()
-              if token.lower().startswith("bearer "):
-                  token = token[7:].strip()
-              if not token:
-                  raise RuntimeError("the STRATZ_TOKEN secret is missing")
+              token = read_token()
               for i in range(5):
                   d = get("https://api.stratz.com/graphql", json.dumps({"query": query}).encode(),
                           {"User-Agent": "STRATZ_API", "Authorization": "Bearer " + token, "Content-Type": "application/json"})
@@ -91,9 +117,13 @@ jobs:
               return heroes
 
           def age_days(path):
+              """Age of the last file that had real per-position numbers."""
               try:
                   with open(path) as f:
-                      then = datetime.fromisoformat(json.load(f)["fetched_at"])
+                      old = json.load(f)
+                  if not old["by_position"]:
+                      return 9999
+                  then = datetime.fromisoformat(old["fetched_at"])
                   return (datetime.now(timezone.utc) - then).total_seconds() / 86400
               except (OSError, ValueError, KeyError):
                   return 9999
